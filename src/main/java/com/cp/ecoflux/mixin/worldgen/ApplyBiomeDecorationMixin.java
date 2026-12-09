@@ -28,11 +28,22 @@ public abstract class ApplyBiomeDecorationMixin {
     )
     private int[] filterNegativeIndices(IntSet intset) {
         int[] arr = intset.toIntArray();
-        for (int i = 0; i < arr.length; i++) {
-            if (arr[i] < 0) {
-                arr[i] = 0;
+        int validCount = 0;
+        for (int idx : arr) {
+            if (idx >= 0) {
+                validCount++;
             }
         }
-        return arr;
+        if (validCount == arr.length) {
+            return arr;
+        }
+        int[] filtered = new int[validCount];
+        int out = 0;
+        for (int idx : arr) {
+            if (idx >= 0) {
+                filtered[out++] = idx;
+            }
+        }
+        return filtered;
     }
 }

@@ -23,12 +23,14 @@ import com.cp.ecoflux.attachment.SuccessionChunkData;
 import com.cp.ecoflux.api.config.SuccessionPathDefinition;
 import com.cp.ecoflux.network.ModNetworking;
 import java.util.List;
+import java.util.Optional;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.protocol.game.ClientboundChunksBiomesPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.neoforged.neoforge.common.NeoForge;
@@ -42,7 +44,9 @@ public final class BiomeTransitionService {
             LevelChunk chunk,
             SuccessionChunkData chunkData,
             SuccessionPathDefinition path) {
-        ResourceKey<Biome> fallbackKey = chunkData.popBiome().orElse(null);
+        Optional<ResourceKey<Biome>> stackedFallback = chunkData.peekBiome();
+        boolean fromStack = stackedFallback.isPresent();
+        ResourceKey<Biome> fallbackKey = stackedFallback.orElse(null);
         if (fallbackKey == null && path.fallbackBiome() != null) {
             ResourceLocation fallbackId = path.fallbackBiome();
             fallbackKey = ResourceKey.create(Registries.BIOME, fallbackId);
@@ -60,21 +64,27 @@ public final class BiomeTransitionService {
             return "区块 " + chunk.getPos() + " 跳过群系回退：已被外部事件取消。";
         }
 
-        Holder<Biome> biomeHolder = level.registryAccess()
+        Optional<Holder.Reference<Biome>> biomeHolderOpt = level.registryAccess()
                 .lookupOrThrow(Registries.BIOME)
-                .getOrThrow(fallbackKey);
+                .get(fallbackKey);
+        if (biomeHolderOpt.isEmpty()) {
+            EcofluxConstants.LOGGER.warn(
+                    "区块 {} 跳过群系回退：未在注册表中找到目标群系 {}",
+                    chunk.getPos(),
+                    fallbackKey.location());
+            return "区块 " + chunk.getPos() + " 跳过群系回退：未找到群系 " + fallbackKey.location() + "。";
+        }
+        Holder<Biome> biomeHolder = biomeHolderOpt.get();
         chunk.fillBiomesFromNoise(
                 (x, y, z, sampler) -> biomeHolder,
                 level.getChunkSource().randomState().sampler());
         chunk.setUnsaved(true);
-        level.getServer()
-                .getPlayerList()
-                .broadcastAll(
-                        ClientboundChunksBiomesPacket.forChunks(List.of(chunk)),
-                        level.dimension());
+        sendChunkBiomesToTracking(level, chunk);
 
         ResourceKey<Biome> oldBiome = chunkData.getCurrentBiome().orElse(null);
-        // Popping was already done above for regression, so we don't push it. We just transition.
+        if (fromStack) {
+            chunkData.popBiome();
+        }
         chunkData.setCurrentBiome(fallbackKey);
         chunkData.softReset();
         chunkData.setLastEvaluationGameTime(level.getGameTime());
@@ -95,7 +105,7 @@ public final class BiomeTransitionService {
 
     public static String applyTransition(ServerLevel level, LevelChunk chunk, SuccessionChunkData chunkData) {
         SuccessionChunkData data = chunkData;
-        java.util.Optional<ResourceKey<Biome>> targetBiome = data.getTargetBiome();
+        Optional<ResourceKey<Biome>> targetBiome = data.getTargetBiome();
         if (targetBiome.isEmpty()) {
             return "区块 " + chunk.getPos() + " 跳过群系转化：没有目标群系。";
         }
@@ -108,18 +118,22 @@ public final class BiomeTransitionService {
             return "区块 " + chunk.getPos() + " 跳过群系转化：已被外部事件取消。";
         }
 
-        Holder<Biome> biomeHolder = level.registryAccess()
+        Optional<Holder.Reference<Biome>> biomeHolderOpt = level.registryAccess()
                 .lookupOrThrow(Registries.BIOME)
-                .getOrThrow(targetBiome.get());
+                .get(targetBiome.get());
+        if (biomeHolderOpt.isEmpty()) {
+            EcofluxConstants.LOGGER.warn(
+                    "区块 {} 跳过群系转化：未在注册表中找到目标群系 {}",
+                    chunk.getPos(),
+                    targetBiome.get().location());
+            return "区块 " + chunk.getPos() + " 跳过群系转化：未找到群系 " + targetBiome.get().location() + "。";
+        }
+        Holder<Biome> biomeHolder = biomeHolderOpt.get();
         chunk.fillBiomesFromNoise(
                 (x, y, z, sampler) -> biomeHolder,
                 level.getChunkSource().randomState().sampler());
         chunk.setUnsaved(true);
-        level.getServer()
-                .getPlayerList()
-                .broadcastAll(
-                        ClientboundChunksBiomesPacket.forChunks(List.of(chunk)),
-                        level.dimension());
+        sendChunkBiomesToTracking(level, chunk);
         ResourceKey<Biome> oldBiome = data.getCurrentBiome().orElse(null);
         data.pushBiome(oldBiome);
         data.setCurrentBiome(targetBiome.get());
@@ -138,5 +152,16 @@ public final class BiomeTransitionService {
         return "区块 " + chunk.getPos() + " 已从 "
                 + (oldBiome == null ? "未知" : oldBiome.location())
                 + " 转化为 " + targetBiome.get().location() + "。";
+    }
+
+    private static void sendChunkBiomesToTracking(ServerLevel level, LevelChunk chunk) {
+        List<ServerPlayer> trackingPlayers = level.getChunkSource().chunkMap.getPlayers(chunk.getPos(), false);
+        if (trackingPlayers.isEmpty()) {
+            return;
+        }
+        ClientboundChunksBiomesPacket packet = ClientboundChunksBiomesPacket.forChunks(List.of(chunk));
+        for (ServerPlayer player : trackingPlayers) {
+            player.connection.send(packet);
+        }
     }
 }
